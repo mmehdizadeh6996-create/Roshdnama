@@ -5,14 +5,55 @@ const path = require('path');
 const cookieParser = require('cookie-parser');
 const jwt = require('jsonwebtoken');
 const { Pool } = require('pg');
+const crypto = require('crypto');
 
 const app = express();
-app.use(cors());
-app.use(express.json());
+const IS_PROD = process.env.NODE_ENV === 'production' || !!process.env.RENDER;
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+// CORS فقط برای دامنه‌های مجاز (سایت خودش هم‌مبدأ است و به CORS نیاز ندارد)
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || process.env.APP_BASE_URL || process.env.SITE_URL || '')
+  .split(',').map(x => x.trim().replace(/\/+$/, '')).filter(Boolean);
+app.use(cors({ origin: (origin, cb) => cb(null, !origin || ALLOWED_ORIGINS.includes(origin)) }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (IS_PROD) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  next();
+});
+app.use(express.json({ limit: '100kb' }));
 app.use(cookieParser());
 
+// محدودکنندهٔ نرخ درخواست (در حافظه؛ برای یک نمونهٔ واحد کافی است)
+const _hits = new Map();
+function rateLimit(key, max, windowMs) {
+  const now = Date.now();
+  const h = (_hits.get(key) || []).filter(t => now - t < windowMs);
+  if (h.length >= max) { _hits.set(key, h); return false; }
+  h.push(now); _hits.set(key, h); return true;
+}
+setInterval(() => { const now = Date.now(); for (const [k, v] of _hits) if (!v.length || now - v[v.length - 1] > 3600e3) _hits.delete(k); }, 600e3).unref();
+// IP واقعی کاربر: Render پشت Cloudflare است و تعداد hop ثابت نیست؛ هدر True-Client-IP توسط لبهٔ شبکه تنظیم می‌شود
+const clientIp = req => String(req.headers['true-client-ip'] || req.headers['cf-connecting-ip'] || req.ip || '');
+const isLoopback = ip => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+// درخواست‌های داخلی (ربات‌ها از 127.0.0.1) از سقف IP معاف‌اند؛ ربات‌ها سقف خودشان را دارند
+const limitByIp = (name, max, windowMs) => (req, res, next) => {
+  const ip = clientIp(req);
+  return isLoopback(ip) || rateLimit(`${name}:${ip}`, max, windowMs) ? next() : res.status(429).json({ error: 'تعداد درخواست‌ها زیاد است. کمی بعد دوباره امتحان کن.' });
+};
+function safeEqual(a, b) {
+  const A = Buffer.from(String(a)), B = Buffer.from(String(b));
+  return A.length === B.length && crypto.timingSafeEqual(A, B);
+}
+
 const ZIBAL_MERCHANT = process.env.ZIBAL_MERCHANT || '';
-const SESSION_SECRET = process.env.SESSION_SECRET || 'roshdink-dev-secret-change-me';
+let SESSION_SECRET = process.env.SESSION_SECRET || '';
+if (SESSION_SECRET.length < 32) {
+  if (IS_PROD) { console.error('FATAL: SESSION_SECRET باید تنظیم شود (حداقل ۳۲ کاراکتر).'); process.exit(1); }
+  SESSION_SECRET = crypto.randomBytes(32).toString('hex'); // فقط توسعه: با هر اجرا عوض می‌شود
+}
 const KAVENEGAR_API_KEY = process.env.KAVENEGAR_API_KEY || '';
 const KAVENEGAR_TEMPLATE = process.env.KAVENEGAR_TEMPLATE || 'otp';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
@@ -133,7 +174,7 @@ function requireAuth(req, res, next) {
 }
 function setAdminCookie(res) {
   const token = jwt.sign({ admin: true }, SESSION_SECRET, { expiresIn: '7d' });
-  res.cookie('admin_session', token, { httpOnly: true, secure: true, sameSite: 'lax', maxAge: 7 * 24 * 3600 * 1000 });
+  res.cookie('admin_session', token, { httpOnly: true, secure: true, sameSite: 'strict', maxAge: 7 * 24 * 3600 * 1000 });
 }
 function requireAdmin(req, res, next) {
   try {
@@ -148,9 +189,19 @@ const otpStore = new Map();
 app.post('/api/auth/otp/request', async (req, res) => {
   const phone = String(req.body?.phone || '').trim();
   if (!isValidPhone(phone)) return res.status(400).json({ error: 'شماره موبایل معتبر نیست.' });
-  const code = String(Math.floor(100000 + Math.random() * 900000));
-  otpStore.set(phone, { code, expires: Date.now() + 2 * 60 * 1000 });
-  if (!KAVENEGAR_API_KEY) return res.json({ ok: true, dev: true, devCode: code });
+  if (!rateLimit(`otp-ip:${clientIp(req)}`, 60, 3600e3) || !rateLimit(`otp-ph:${phone}`, 5, 3600e3))
+    return res.status(429).json({ error: 'تعداد درخواست کد زیاد است. بعداً دوباره امتحان کن.' });
+  const prev = otpStore.get(phone);
+  if (prev && prev.sentAt && Date.now() - prev.sentAt < 60 * 1000)
+    return res.status(429).json({ error: 'کمی صبر کن و بعد دوباره کد بگیر.' });
+  const code = String(crypto.randomInt(100000, 1000000));
+  otpStore.set(phone, { code, expires: Date.now() + 2 * 60 * 1000, sentAt: Date.now(), tries: 0 });
+  if (!KAVENEGAR_API_KEY) {
+    // کد فقط در حالت توسعهٔ صریح (ALLOW_DEV_OTP=1) در پاسخ برمی‌گردد؛ در تولید هرگز
+    if (process.env.ALLOW_DEV_OTP === '1' && !IS_PROD) return res.json({ ok: true, dev: true, devCode: code });
+    otpStore.delete(phone);
+    return res.status(503).json({ error: 'سرویس پیامک هنوز تنظیم نشده است.' });
+  }
   try {
     const url = `https://api.kavenegar.com/v1/${encodeURIComponent(KAVENEGAR_API_KEY)}/verify/lookup.json?receptor=${encodeURIComponent(phone)}&token=${encodeURIComponent(code)}&template=${encodeURIComponent(KAVENEGAR_TEMPLATE)}`;
     const kRes = await fetch(url);
@@ -165,9 +216,12 @@ app.post('/api/auth/otp/request', async (req, res) => {
 app.post('/api/auth/otp/verify', async (req, res) => {
   const phone = String(req.body?.phone || '').trim();
   const code = String(req.body?.code || '').trim();
+  if (!rateLimit(`otpv-ip:${clientIp(req)}`, 60, 3600e3)) return res.status(429).json({ error: 'تلاش‌های زیاد. بعداً دوباره امتحان کن.' });
   const entry = otpStore.get(phone);
   if (!entry || entry.expires < Date.now()) return res.status(400).json({ error: 'کد منقضی شده. دوباره درخواست بده.' });
-  if (entry.code !== code) return res.status(400).json({ error: 'کد وارد شده اشتباه است.' });
+  entry.tries = (entry.tries || 0) + 1;
+  if (entry.tries > 5) { otpStore.delete(phone); return res.status(429).json({ error: 'تلاش‌های زیاد. کد جدید بگیر.' }); }
+  if (!safeEqual(entry.code, code)) return res.status(400).json({ error: 'کد وارد شده اشتباه است.' });
   otpStore.delete(phone);
   try { const user = await findOrCreateUser(phone); setSessionCookie(res, user); res.json({ ok: true, phone: user.phone }); }
   catch (err) { fail(res, err); }
@@ -176,7 +230,8 @@ app.post('/api/auth/logout', (req, res) => { res.clearCookie('session'); res.jso
 
 /* ---------- ورود ادمین ---------- */
 app.post('/api/admin/login', (req, res) => {
-  if (!ADMIN_PASSWORD || req.body?.password !== ADMIN_PASSWORD) return res.status(401).json({ error: 'رمز اشتباه است.' });
+  if (!rateLimit(`admin-ip:${clientIp(req)}`, 8, 15 * 60e3)) return res.status(429).json({ error: 'تلاش‌های زیاد. ۱۵ دقیقه بعد دوباره امتحان کن.' });
+  if (!ADMIN_PASSWORD || !safeEqual(req.body?.password ?? '', ADMIN_PASSWORD)) return res.status(401).json({ error: 'رمز اشتباه است.' });
   setAdminCookie(res); res.json({ ok: true });
 });
 app.post('/api/admin/logout', (req, res) => { res.clearCookie('admin_session'); res.json({ ok: true }); });
@@ -468,7 +523,7 @@ app.delete('/api/admin/discounts/:id', requireAdmin, async (req, res) => {
 });
 
 /* ---------- پرداخت (زیبال) ---------- */
-app.post('/api/payment/request', async (req, res) => {
+app.post('/api/payment/request', limitByIp('pay', 60, 3600e3), async (req, res) => {
   try {
     if (!ZIBAL_MERCHANT) return res.status(500).json({ error: 'درگاه پرداخت هنوز تنظیم نشده است.' });
     const { planId, billing, phone, discountCode } = req.body || {};
@@ -510,29 +565,35 @@ app.post('/api/payment/request', async (req, res) => {
 });
 
 app.get('/api/payment/callback', async (req, res) => {
-  const { trackId, success, orderId } = req.query;
+  // امنیت: تأیید همیشه با trackId ذخیره‌شدهٔ خود سفارش و مقایسهٔ مبلغ انجام می‌شود (نه مقدارِ ارسالی در URL)،
+  // و فقط یک بار از pending/failed به paid می‌رود؛ پس نه سفارش ارزان‌تر جای گران‌تر تأیید می‌شود و نه تحویل تکراری رخ می‌دهد.
+  const failRedirect = () => res.redirect('/dashboard.html?payment=failed');
   try {
-    const orderRes = await pool.query('SELECT * FROM orders WHERE id=$1', [orderId]);
-    const order = orderRes.rows[0];
-    if (String(success) !== '1' || !order) {
-      if (order) await pool.query("UPDATE orders SET status='failed' WHERE id=$1", [orderId]);
-      return res.redirect(`/dashboard.html?payment=failed`);
-    }
+    const orderId = String(req.query.orderId || '');
+    if (!/^\d{1,12}$/.test(orderId)) return failRedirect();
+    const order = (await pool.query('SELECT * FROM orders WHERE id=$1', [orderId])).rows[0];
+    if (!order) return failRedirect();
+    if (order.status === 'paid') return res.redirect('/dashboard.html?payment=success');
+    if (!order.track_id) return failRedirect();
+    if (String(req.query.success) !== '1') return failRedirect(); // وضعیت سفارش از روی URL تغییر نمی‌کند
     const vRes = await fetch('https://gateway.zibal.ir/v1/verify', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ merchant: ZIBAL_MERCHANT, trackId }),
+      body: JSON.stringify({ merchant: ZIBAL_MERCHANT, trackId: order.track_id }),
     });
     const vData = await vRes.json();
-    if (vData.result === 100 || vData.result === 201) {
-      await pool.query("UPDATE orders SET status='paid', ref_number=$1 WHERE id=$2", [vData.refNumber || trackId, orderId]);
-      try { await fulfil.scheduleOrder(order.id, order.user_id, order.plan_id, order.cycle); fulfil.tick().catch(() => {}); } catch (e) { console.error('schedule error', e); }
-      const userRes = await pool.query('SELECT * FROM users WHERE id=$1', [order.user_id]);
-      if (userRes.rows[0]) setSessionCookie(res, userRes.rows[0]);
-      return res.redirect(`/dashboard.html?payment=success&ref=${encodeURIComponent(vData.refNumber || trackId)}`);
+    const amountOk = Number(vData.amount) === Number(order.amount_toman) * 10;
+    if ((vData.result === 100 || vData.result === 201) && amountOk) {
+      const upd = await pool.query("UPDATE orders SET status='paid', ref_number=$1 WHERE id=$2 AND status IN ('pending','failed') RETURNING id", [vData.refNumber || order.track_id, order.id]);
+      if (upd.rowCount) {
+        try { await fulfil.scheduleOrder(order.id, order.user_id, order.plan_id, order.cycle); fulfil.tick().catch(() => {}); } catch (e) { console.error('schedule error', e); }
+        const userRes = await pool.query('SELECT * FROM users WHERE id=$1', [order.user_id]);
+        if (userRes.rows[0]) setSessionCookie(res, userRes.rows[0]);
+      }
+      return res.redirect(`/dashboard.html?payment=success&ref=${encodeURIComponent(vData.refNumber || order.track_id)}`);
     }
-    await pool.query("UPDATE orders SET status='failed' WHERE id=$1", [orderId]);
-    return res.redirect(`/dashboard.html?payment=failed`);
-  } catch (err) { console.error(err); return res.redirect(`/dashboard.html?payment=failed`); }
+    if (vData.result === 100 || vData.result === 201) console.error('Zibal amount mismatch for order', order.id, vData.amount, order.amount_toman);
+    return failRedirect();
+  } catch (err) { console.error(err); return failRedirect(); }
 });
 
 /* ---------- تحلیل عمومی سایت (صفحه‌ی اصلی) ---------- */
@@ -587,14 +648,15 @@ async function getPSI(url, strategy) {
 }
 app.get('/api/psi-relay', async (req, res) => {
   try {
-    if (PSI_RELAY_KEY && req.headers['x-relay-key'] !== PSI_RELAY_KEY) return res.status(401).json({ error: 'دسترسی مجاز نیست.' });
+    if (!PSI_RELAY_KEY) return res.status(404).json({ error: 'not found' }); // بدون کلید غیرفعال است
+    if (!safeEqual(req.headers['x-relay-key'] || '', PSI_RELAY_KEY)) return res.status(401).json({ error: 'دسترسی مجاز نیست.' });
     const url = String(req.query.url || ''), strategy = req.query.strategy === 'desktop' ? 'desktop' : 'mobile';
     if (!url) return res.status(400).json({ error: 'آدرس ارسال نشده است.' });
     res.json(await runPSI(url, strategy));
   } catch (err) { console.error(err); res.status(502).json({ error: String(err.message || err) }); }
 });
 app.get('/api/health', (req, res) => res.json({ ok: true }));
-app.post('/api/analyze', async (req, res) => {
+app.post('/api/analyze', limitByIp('analyze', 30, 3600e3), async (req, res) => {
   try {
     let raw = String(req.body?.domain || '').trim();
     if (!raw) return res.status(400).json({ error: 'آدرس سایت ارسال نشده است.' });
@@ -613,7 +675,13 @@ app.post('/api/analyze', async (req, res) => {
 /* ---------- سرو کردن فایل‌های استاتیک سایت ---------- */
 app.get('/37110475.txt', (req, res) => res.type('text/plain').send('')); // تایید مالکیت دامنه برای ای‌نماد
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'roshdnama.html')));
-app.use(express.static(__dirname, { index: false }));
+// فایل‌های سورس/تنظیمات هرگز از طریق وب سرو نمی‌شوند
+const BLOCKED = /^\/(?:server|fulfil|unified)\.js$|^\/bots(?:\/|$)|^\/node_modules(?:\/|$)|^\/package(?:-lock)?\.json$|^\/(?:liara|render)\.(?:json|ya?ml)$|\/\.|\.(?:md|map|env|lock|sql)$/i;
+app.use((req, res, next) => {
+  let p = req.path; try { p = decodeURIComponent(p); } catch (e) { return res.status(400).end(); }
+  return BLOCKED.test(p) ? res.status(404).end() : next();
+});
+app.use(express.static(__dirname, { index: false, dotfiles: 'deny' }));
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`API روی پورت ${PORT} اجرا شد`));

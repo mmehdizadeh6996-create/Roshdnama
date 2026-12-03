@@ -55,4 +55,12 @@ http.createServer((req, res) => {
   req.pipe(up);
 }).listen(PORT, () => log(`public port ${PORT}: ${APPS.map(a => a.name).join(', ')}`));
 
+// نگه‌داشتن سرویس رایگان بیدار (Render بعد از ۱۵ دقیقه بدون ترافیک می‌خوابد و ربات‌ها/پایش پرداخت متوقف می‌شوند).
+// یک سرویس همیشه‌روشن حدود ۷۲۰-۷۴۴ ساعت در ماه مصرف می‌کند و در سقف ۷۵۰ ساعت رایگان می‌ماند. خاموش: KEEP_ALIVE=0
+const SELF = (env.RENDER_EXTERNAL_URL || env.PUBLIC_URL || env.APP_BASE_URL || '').replace(/\/$/, '');
+if (SELF && env.KEEP_ALIVE !== '0') {
+  setInterval(() => { fetch(SELF + '/__health', { signal: AbortSignal.timeout(15000) }).catch(() => {}); }, 10 * 60 * 1000);
+  log('keep-alive ping enabled ->', SELF);
+}
+
 for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { stopping = true; for (const c of procs.values()) c.kill(s); setTimeout(() => process.exit(0), 3000); });
