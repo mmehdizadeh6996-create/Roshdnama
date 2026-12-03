@@ -9,7 +9,7 @@ const crypto = require('crypto');
 
 const app = express();
 const IS_PROD = process.env.NODE_ENV === 'production' || !!process.env.RENDER;
-app.set('trust proxy', 1);           // پشت پروکسی Render: IP واقعی کاربر در req.ip
+app.set('trust proxy', 1);
 app.disable('x-powered-by');
 // CORS فقط برای دامنه‌های مجاز (سایت خودش هم‌مبدأ است و به CORS نیاز ندارد)
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || process.env.APP_BASE_URL || process.env.SITE_URL || '')
@@ -35,8 +35,14 @@ function rateLimit(key, max, windowMs) {
   h.push(now); _hits.set(key, h); return true;
 }
 setInterval(() => { const now = Date.now(); for (const [k, v] of _hits) if (!v.length || now - v[v.length - 1] > 3600e3) _hits.delete(k); }, 600e3).unref();
-const limitByIp = (name, max, windowMs) => (req, res, next) =>
-  rateLimit(`${name}:${req.ip}`, max, windowMs) ? next() : res.status(429).json({ error: 'تعداد درخواست‌ها زیاد است. کمی بعد دوباره امتحان کن.' });
+// IP واقعی کاربر: Render پشت Cloudflare است و تعداد hop ثابت نیست؛ هدر True-Client-IP توسط لبهٔ شبکه تنظیم می‌شود
+const clientIp = req => String(req.headers['true-client-ip'] || req.headers['cf-connecting-ip'] || req.ip || '');
+const isLoopback = ip => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+// درخواست‌های داخلی (ربات‌ها از 127.0.0.1) از سقف IP معاف‌اند؛ ربات‌ها سقف خودشان را دارند
+const limitByIp = (name, max, windowMs) => (req, res, next) => {
+  const ip = clientIp(req);
+  return isLoopback(ip) || rateLimit(`${name}:${ip}`, max, windowMs) ? next() : res.status(429).json({ error: 'تعداد درخواست‌ها زیاد است. کمی بعد دوباره امتحان کن.' });
+};
 function safeEqual(a, b) {
   const A = Buffer.from(String(a)), B = Buffer.from(String(b));
   return A.length === B.length && crypto.timingSafeEqual(A, B);
@@ -183,7 +189,7 @@ const otpStore = new Map();
 app.post('/api/auth/otp/request', async (req, res) => {
   const phone = String(req.body?.phone || '').trim();
   if (!isValidPhone(phone)) return res.status(400).json({ error: 'شماره موبایل معتبر نیست.' });
-  if (!rateLimit(`otp-ip:${req.ip}`, 20, 3600e3) || !rateLimit(`otp-ph:${phone}`, 5, 3600e3))
+  if (!rateLimit(`otp-ip:${clientIp(req)}`, 60, 3600e3) || !rateLimit(`otp-ph:${phone}`, 5, 3600e3))
     return res.status(429).json({ error: 'تعداد درخواست کد زیاد است. بعداً دوباره امتحان کن.' });
   const prev = otpStore.get(phone);
   if (prev && prev.sentAt && Date.now() - prev.sentAt < 60 * 1000)
@@ -210,7 +216,7 @@ app.post('/api/auth/otp/request', async (req, res) => {
 app.post('/api/auth/otp/verify', async (req, res) => {
   const phone = String(req.body?.phone || '').trim();
   const code = String(req.body?.code || '').trim();
-  if (!rateLimit(`otpv-ip:${req.ip}`, 30, 3600e3)) return res.status(429).json({ error: 'تلاش‌های زیاد. بعداً دوباره امتحان کن.' });
+  if (!rateLimit(`otpv-ip:${clientIp(req)}`, 60, 3600e3)) return res.status(429).json({ error: 'تلاش‌های زیاد. بعداً دوباره امتحان کن.' });
   const entry = otpStore.get(phone);
   if (!entry || entry.expires < Date.now()) return res.status(400).json({ error: 'کد منقضی شده. دوباره درخواست بده.' });
   entry.tries = (entry.tries || 0) + 1;
@@ -224,7 +230,7 @@ app.post('/api/auth/logout', (req, res) => { res.clearCookie('session'); res.jso
 
 /* ---------- ورود ادمین ---------- */
 app.post('/api/admin/login', (req, res) => {
-  if (!rateLimit(`admin-ip:${req.ip}`, 8, 15 * 60e3)) return res.status(429).json({ error: 'تلاش‌های زیاد. ۱۵ دقیقه بعد دوباره امتحان کن.' });
+  if (!rateLimit(`admin-ip:${clientIp(req)}`, 8, 15 * 60e3)) return res.status(429).json({ error: 'تلاش‌های زیاد. ۱۵ دقیقه بعد دوباره امتحان کن.' });
   if (!ADMIN_PASSWORD || !safeEqual(req.body?.password ?? '', ADMIN_PASSWORD)) return res.status(401).json({ error: 'رمز اشتباه است.' });
   setAdminCookie(res); res.json({ ok: true });
 });
@@ -517,7 +523,7 @@ app.delete('/api/admin/discounts/:id', requireAdmin, async (req, res) => {
 });
 
 /* ---------- پرداخت (زیبال) ---------- */
-app.post('/api/payment/request', limitByIp('pay', 20, 3600e3), async (req, res) => {
+app.post('/api/payment/request', limitByIp('pay', 60, 3600e3), async (req, res) => {
   try {
     if (!ZIBAL_MERCHANT) return res.status(500).json({ error: 'درگاه پرداخت هنوز تنظیم نشده است.' });
     const { planId, billing, phone, discountCode } = req.body || {};
@@ -650,7 +656,7 @@ app.get('/api/psi-relay', async (req, res) => {
   } catch (err) { console.error(err); res.status(502).json({ error: String(err.message || err) }); }
 });
 app.get('/api/health', (req, res) => res.json({ ok: true }));
-app.post('/api/analyze', limitByIp('analyze', 10, 3600e3), async (req, res) => {
+app.post('/api/analyze', limitByIp('analyze', 30, 3600e3), async (req, res) => {
   try {
     let raw = String(req.body?.domain || '').trim();
     if (!raw) return res.status(400).json({ error: 'آدرس سایت ارسال نشده است.' });
