@@ -674,6 +674,9 @@ app.post('/api/analyze', limitByIp('analyze', 30, 3600e3), async (req, res) => {
 
 /* ---------- سرو کردن فایل‌های استاتیک سایت ---------- */
 app.get('/37110475.txt', (req, res) => res.type('text/plain').send('')); // تایید مالکیت دامنه برای ای‌نماد
+app.get('/robots.txt', (req, res) => res.type('text/plain').send('User-agent: *\nDisallow: /api/\nDisallow: /admin.html\nDisallow: /dashboard.html\nSitemap: https://roshdink.ir/sitemap.xml\n'));
+app.get('/sitemap.xml', (req, res) => res.type('application/xml').send('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + ['', 'tahlil-site', 'seo-hooshmand'].map(p => '<url><loc>https://roshdink.ir/' + p + '</loc></url>').join('') + '</urlset>'));
+for (const p of ['tahlil-site', 'seo-hooshmand']) app.get('/' + p, (req, res) => res.sendFile(path.join(__dirname, p + '.html')));
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'roshdnama.html')));
 // فایل‌های سورس/تنظیمات هرگز از طریق وب سرو نمی‌شوند
 const BLOCKED = /^\/(?:server|fulfil|unified)\.js$|^\/bots(?:\/|$)|^\/node_modules(?:\/|$)|^\/package(?:-lock)?\.json$|^\/(?:liara|render)\.(?:json|ya?ml)$|\/\.|\.(?:md|map|env|lock|sql)$/i;
