@@ -183,6 +183,7 @@ async function createOrder(chatId, plan, months, test = false) {
       const r = await q(
         `INSERT INTO tg_orders(chat_id, plan, months, amount_micro, expires_at, test, code, discount_pct) VALUES($1,$2,$3,$4, now() + ($5 || ' minutes')::interval, $6, $7, $8) RETURNING *`,
         [chatId, plan.id, months, amount, String(ORDER_TTL_MIN), test, dc ? dc.code : null, pct]);
+      _wake = true;
       return r.rows[0];
     } catch (e) { if (e.code !== '23505') throw e; }                 // amount already used by another pending order → retry
   }
@@ -260,9 +261,12 @@ async function checkPayments() {
   finally { polling = false; }
   return matched;
 }
+// Neon (پلن رایگان) فقط وقتی کوئری برسد بیدار می‌شود؛ بدون سفارش باز، دیتابیس را هر ۲۰ ثانیه بیدار نمی‌کنیم.
+let _wake = false, _idleUntil = 0;
+const IDLE_POLL_MS = Math.max(60, Number(process.env.IDLE_POLL_SEC || 7200)) * 1000;
 async function pollLoop() {
   for (;;) {
-    try { const n = pool && WALLET_OK ? (await q("SELECT COUNT(*)::int AS c FROM tg_orders WHERE status='pending' OR (status='expired' AND txid IS NULL AND expires_at > now() - interval '24 hours')")).rows[0].c : 0; if (n) await checkPayments(); }
+    try { if (!(_wake || Date.now() >= _idleUntil)) { await sleep(POLL_SEC * 1000); continue; } _wake = false; const n = pool && WALLET_OK ? (await q("SELECT COUNT(*)::int AS c FROM tg_orders WHERE status='pending' OR (status='expired' AND txid IS NULL AND expires_at > now() - interval '24 hours')")).rows[0].c : 0; if (n) await checkPayments(); else _idleUntil = Date.now() + IDLE_POLL_MS; }
     catch (e) { log('pollLoop', e.message); }
     await sleep(POLL_SEC * 1000);
   }
